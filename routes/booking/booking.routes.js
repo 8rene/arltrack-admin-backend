@@ -30,7 +30,7 @@ export const registerBookingRoutes = (app) => {
   app.post("/api/bookings/:id/refund-after-cancel", verifyToken, requireRole([roles.ADMIN, roles.OWNER]), refundAfterCancel);
   // No Deposit Refund (before or after pickup): deposit kept, everything else refunded (see refundRequest.service.js → markBookingNoShow).
   app.post("/api/bookings/:id/no-show", verifyToken, requireRole([roles.ADMIN, roles.OWNER]), markNoShow);
-  // Supervisor, Admin, Owner. Preview first (what goes + what is in the way); only Owner/Admin can force past blockers.
-  app.get("/api/bookings/:id/delete-preview", verifyToken, requireRole(allowed), deleteBookingPreview);
-  app.delete("/api/bookings/:id",verifyToken, requireRole(allowed), deleteBooking);
+  // Admin / Owner ONLY. A Supervisor can never delete (archive) a booking. Preview first (what goes + what is in the way).
+  app.get("/api/bookings/:id/delete-preview", verifyToken, requireRole([roles.ADMIN, roles.OWNER]), deleteBookingPreview);
+  app.delete("/api/bookings/:id", verifyToken, requireRole([roles.ADMIN, roles.OWNER]), deleteBooking);
 };
