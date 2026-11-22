@@ -9,9 +9,8 @@
 // but this one runs server-side, so it can set a real identifying User-Agent
 // per Nominatim's usage policy — a browser blocks JS from doing that.
 //
-// SET ONE OF THESE in the backend's environment (Vercel project settings):
+// SET this in the backend's environment (Vercel project settings):
 //   NOMINATIM_CONTACT_EMAIL   a real contact address, e.g. admin@yourdomain.com  (recommended)
-//   NOMINATIM_USER_AGENT      or a full custom User-Agent string
 // Nominatim may block requests that do not identify the app, which would leave every coding
 // check on the fixed fallback schedule.
 
@@ -40,7 +39,6 @@ function remember(key, city, ttlMs) {
 }
 
 function userAgent() {
-  if (process.env.NOMINATIM_USER_AGENT) return process.env.NOMINATIM_USER_AGENT;
   const contact = process.env.NOMINATIM_CONTACT_EMAIL;
   if (!contact && !warnedNoContact) {
     warnedNoContact = true;

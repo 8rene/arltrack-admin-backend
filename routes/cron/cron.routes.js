@@ -57,7 +57,7 @@ export const registerCronRoutes = (app) => {
     }
   });
 
-  // Deletes Sheets date tabs past the 3-day window. Add ?dryRun=1 to only list what would be deleted.
+  // Deletes Sheets date tabs past the 5-day window. Add ?dryRun=1 to only list what would be deleted.
   app.get("/api/cron/prune-sheet-tabs", verifyCronRequest, async (req, res) => {
     try {
       const result = await runPruneSheetTabs({ dryRun: req.query.dryRun === "1" });

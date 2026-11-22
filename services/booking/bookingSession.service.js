@@ -274,9 +274,13 @@ export const markDroppedOff = async (bookingSessionID) => {
  * rewritten, so any saved pointCount is now stale — clear it and let
  * getArchivePointCount below recount lazily the next time History loads.
  */
-export const recordArchiveFlush = async (bookingSessionID, archiveUrl, { final = false } = {}) => {
+export const recordArchiveFlush = async (bookingSessionID, archiveUrl, { final = false, flushedThroughDate = null } = {}) => {
   await SESSIONS().doc(bookingSessionID).update({
     archiveUrl,
+    // PHT date ("YYYY-MM-DD") the saved file is safely complete from the start up to (see flushBookingHistory).
+    // The next flush only re-reads Sheets tabs from this date on, and the tab-prune job never deletes a tab
+    // on/after it while the trip is still open.
+    ...(flushedThroughDate ? { flushedThroughDate } : {}),
     pointCount: admin.firestore.FieldValue.delete(),
     lastArchivedAt: admin.firestore.FieldValue.serverTimestamp(),
     // `final` = this save happened after the trip ended/was flagged stolen, i.e. it is the last one.

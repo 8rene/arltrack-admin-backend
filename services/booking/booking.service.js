@@ -4,7 +4,7 @@ import admin from "firebase-admin";
 import { getSessionById, recordArchiveFlush, getSessionByBookingID, markSessionActive, markSessionEnded, markSessionCancelled, markSessionStolen, markDroppedOff, updateSessionStops } from "../../services/booking/bookingSession.service.js";
 import { toDate, sessionStartedAt, sessionEndedAt } from "../../utils/date/sessionDates.js";
 import { fetchSessionRows } from "../../services/sheets/sheets.service.js";
-import { datesBetweenPHT } from "../../utils/date/phtDate.js";
+import { datesBetweenPHT, phtDateFromInstant } from "../../utils/date/phtDate.js";
 import { getPhaseChecklist, describeMissingInspection } from "../../services/vehicleDocumentation/vehicleDocumentation.service.js";
 import { resolveInspectionReminders } from "../../services/inspectionReminders/inspectionReminders.service.js";
 import { computeAmounts, derivePaymentStage, findOpenRefundRequest } from "../../services/payments/payments.service.js";
@@ -1534,16 +1534,46 @@ export const flushBookingHistory = async (bookingSessionID) => {
   // dated in the future — so "now" is the true upper bound (no wasted reads of
   // Sheets tabs that don't exist yet).
   const end = new Date();
-  const dateStrings = datesBetweenPHT(pickup, end);
-
-  const rows = await fetchSessionRows(data.carID, bookingSessionID, dateStrings);
-  const fullTrail = rows
-    .filter((r) => typeof r.lat === "number" && typeof r.lng === "number" && r.at)
-    .map((r) => ({ lat: r.lat, lng: r.lng, at: r.at, speed: r.speed ?? 0, offline: r.offline === true }))
-    .sort((a, b) => new Date(a.at) - new Date(b.at));
 
   const filePath = `bookingHistory/${bookingSessionID}.json`;
   const file = bucket.file(filePath);
+
+  // INCREMENTAL: once a flush has succeeded the session carries flushedThroughDate, and the saved file already
+  // holds every point up to then. So we download that file and only read the Sheets tabs from that date on,
+  // instead of re-reading (and depending on) every tab since pickup. A "not found" file, or a session with no
+  // marker yet (first flush / trips from before this change), falls back to the full rebuild from pickup.
+  // Any OTHER error while reading the file is thrown: overwriting a good file with a partial rebuild is worse
+  // than failing, and a failed flush just retries next run (the marker keeps its tabs safe from the prune job).
+  let existingPoints = [];
+  let readFrom = pickup;
+  if (data.flushedThroughDate) {
+    try {
+      const [buf] = await file.download();
+      const parsed = JSON.parse(buf.toString("utf8"));
+      existingPoints = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.points) ? parsed.points : null;
+      if (existingPoints === null) throw new Error("saved history file has no points array");
+      readFrom = new Date(`${data.flushedThroughDate}T00:00:00+08:00`);
+    } catch (err) {
+      if (err?.code === 404) {
+        existingPoints = [];
+        readFrom = pickup; // file really is gone -> rebuild what the sheet still has
+      } else {
+        throw err;
+      }
+    }
+  }
+  const dateStrings = datesBetweenPHT(readFrom, end);
+
+  const rows = await fetchSessionRows(data.carID, bookingSessionID, dateStrings);
+  const newPoints = rows
+    .filter((r) => typeof r.lat === "number" && typeof r.lng === "number" && r.at)
+    .map((r) => ({ lat: r.lat, lng: r.lng, at: r.at, speed: r.speed ?? 0, offline: r.offline === true }));
+
+  // Append: existing points + the freshly read ones, de-duplicated by timestamp (the re-read days overlap).
+  const byAt = new Map();
+  for (const p of existingPoints) if (p && p.at) byAt.set(String(p.at), p);
+  for (const p of newPoints) byAt.set(String(p.at), p);
+  const fullTrail = [...byAt.values()].sort((a, b) => new Date(a.at) - new Date(b.at));
 
   // Shape changed from a bare points array to an object carrying this trip's
   // geofence zones + alert timeline (and coding-restriction alerts) alongside
@@ -1604,7 +1634,14 @@ export const flushBookingHistory = async (bookingSessionID) => {
 
   const archiveUrl = `https://storage.googleapis.com/${bucket.name}/${filePath}`;
   // A save made after the trip ended / was flagged stolen is the final one: it clears the retry flag.
-  await recordArchiveFlush(bookingSessionID, archiveUrl, { final: data.status === "ended" || data.status === "stolen" });
+  // Marker = 2 PHT days back from now. Pings a tracker buffered while offline are filed under the day they
+  // were recorded (not the day they arrive), so the next flush re-reads a couple of days to catch late ones.
+  const flushedThroughDate = phtDateFromInstant(new Date(end.getTime() - 2 * 24 * 60 * 60 * 1000));
+  await recordArchiveFlush(bookingSessionID, archiveUrl, {
+    final: data.status === "ended" || data.status === "stolen",
+    // Never move the marker earlier than the trip's own first day.
+    flushedThroughDate: flushedThroughDate < phtDateFromInstant(pickup) ? phtDateFromInstant(pickup) : flushedThroughDate,
+  });
 
   return archiveUrl;
 };
