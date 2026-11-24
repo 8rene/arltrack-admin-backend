@@ -34,7 +34,6 @@ export const getActiveSessionByCar = async (carID) => {
   const docs = snap.docs.slice().sort(
     (a, b) => (sessionStartedAt(b.data())?.getTime() ?? 0) - (sessionStartedAt(a.data())?.getTime() ?? 0)
   );
-  if (docs.length > 1) console.warn(`[SESSION] car ${carID} has ${docs.length} active sessions -- using the newest; close the others`);
   const doc = docs[0];
   return { ref: doc.ref, data: doc.data() };
 };

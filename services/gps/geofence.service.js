@@ -47,12 +47,13 @@ export const checkGeofence = (lat, lng, zones = []) => {
 };
 
 /**
- * How many pings in a row must disagree with the logged state before a
- * breach / cleared entry is written. One stray GPS fix (or a car sitting on a
- * zone's edge) therefore can't raise an alert by itself. Trackers ping every
- * few seconds, so confirming costs a real breach only a few seconds.
+ * How many pings in a row must disagree with the logged state before an entry is written.
+ *  - BREACH (car is outside its zone): 1 -> flagged on the very first ping outside, no confirmation wait.
+ *  - CLEARED (car is back inside):     2 -> still needs two pings in a row, so a car sitting on a zone's edge
+ *                                         can't flip back and forth and spam "cleared" / "breach" entries.
  */
-export const GEOFENCE_CONFIRM_PINGS = 2;
+export const GEOFENCE_BREACH_CONFIRM_PINGS = 1;
+export const GEOFENCE_CLEAR_CONFIRM_PINGS = 2;
 
 /**
  * Debounce for geofence transitions. `wasBreached` is the state the log
@@ -61,7 +62,12 @@ export const GEOFENCE_CONFIRM_PINGS = 2;
  *  - different        -> count it; once it reaches `required` in a row, it is a real transition
  * @returns {{ transition: boolean, count: number }} count = value to store back on the session
  */
-export const nextGeofenceFlip = ({ breached, wasBreached, flipCount = 0, required = GEOFENCE_CONFIRM_PINGS }) => {
+export const nextGeofenceFlip = ({
+  breached,
+  wasBreached,
+  flipCount = 0,
+  required = breached ? GEOFENCE_BREACH_CONFIRM_PINGS : GEOFENCE_CLEAR_CONFIRM_PINGS,
+}) => {
   if (breached === wasBreached) return { transition: false, count: 0 };
   const count = (Number(flipCount) || 0) + 1;
   return count >= required ? { transition: true, count: 0 } : { transition: false, count };
@@ -70,7 +76,7 @@ export const nextGeofenceFlip = ({ breached, wasBreached, flipCount = 0, require
 
 /**
  * The full geofence transition rule for one ping, as one pure function so it can be tested on its own.
- * The two-ping rule (nextGeofenceFlip) decides when a breach / cleared entry is written.
+ * nextGeofenceFlip decides when a breach (immediate) / cleared (two pings in a row) entry is written.
  * After drop-off the car is still tracked and a car outside its zone is still worth knowing about (Live
  * warning + Logs), so breach / cleared entries keep being written — they are just tagged afterDropOff so the
  * log says so, and the caller skips the staff notification for them.

@@ -114,8 +114,7 @@ const isUsableCodingResult = (r) =>
 // The answer depends on which city Nominatim puts this exact spot in, which can wobble ping to ping near a city line,
 // and a failed lookup used to switch to the fixed MMDA schedule. Either made a restriction that is really on all day
 // log "Started" / "Ended" over and over. So an alert only changes when:
-//   - Started:  this spot AND the previous spot both say restricted (the first ping of a trip has no previous one, so
-//               it counts on its own);
+//   - Started:  this spot says restricted (no previous-ping confirmation);
 //   - Ended:    the day / plate / override says so (holiday, suspended), OR the rule's own end time has passed, OR this
 //               spot AND the previous spot both say not restricted (the car really left the city's rule);
 //   - a fixed-schedule fallback answer, or an out-of-order ping, never changes anything.
@@ -140,7 +139,7 @@ const evaluateCoding = async ({ carID, data, lat, lng, prevPosition, now, droppe
   let codingChange = null; // "restricted" | "cleared" | null
   if (isUsableCodingResult(codingResult) && !isOlderThanLastAlert(lastCodingAlert, now) && codingResult.restricted !== wasRestricted) {
     if (codingResult.restricted) {
-      if (await previousPingAgrees(true)) codingChange = "restricted";
+      codingChange = "restricted"; // no previous-ping confirmation: the first usable restricted answer starts it
     } else if (
       DEFINITIVE_NOT_RESTRICTED.has(codingResult.reason) ||
       codingWindowOver(lastCodingAlert, now) ||
@@ -250,8 +249,8 @@ const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) =
   // Geofence and coding alerts both keep being logged (and shown Live); entries written after drop-off are
   // tagged afterDropOff, and a geofence breach after drop-off does not notify staff.
   const droppedOff = !!data.droppedOffTime;
-  // Two pings in a row must disagree with the logged state before it changes (see geofence.service.js),
-  // so a single bad fix or a car on a zone edge can't raise or clear an alert. The running count lives on
+  // A breach is logged on the first ping outside the zone; "cleared" still needs two pings in a row
+  // (see geofence.service.js), so a car on a zone edge can't flip the alert back and forth. The running count lives on
   // the session and rides in the same write as everything else — no extra read or write.
   const decision = isOlderThanLastAlert(lastGeofenceAlert, now)
     ? { entry: null, count: Number(data.geofenceFlipCount) || 0 } // out-of-order ping: leave the geofence state alone
