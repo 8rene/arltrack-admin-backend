@@ -70,7 +70,7 @@ export function reverseGeocodeCity(lat, lng) {
   if (pending.has(key)) return pending.get(key);
 
   const promise = scheduleCall(() =>
-    fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=18&accept-language=en`, {
+    fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=10&addressdetails=1&accept-language=en`, {
       headers: { "User-Agent": userAgent() },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
@@ -80,7 +80,10 @@ export function reverseGeocodeCity(lat, lng) {
       })
       .then((json) => {
         const a = json?.address || {};
-        const city = a.city || a.town || a.municipality || a.county || null;
+        // zoom=10 asks for the city/municipality itself, so two cars a few metres apart get the same answer
+        // (zoom=18 returned the nearest building, whose address often lacks a municipality). A county/province
+        // is NOT a city: treating it as one made a restricted spot look "not restricted" -- report unknown instead.
+        const city = a.city || a.town || a.municipality || null;
         remember(key, city, Infinity);
         return city;
       })

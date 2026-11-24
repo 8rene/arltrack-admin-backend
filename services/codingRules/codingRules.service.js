@@ -1,5 +1,6 @@
 import { db } from "../../config/firebaseConnection/firebase.js";
 import { DAY_NAMES } from "../../utils/date/holidayCalendar.js";
+import { refreshCodingAfterSetupChange } from "../gps/livePing.service.js";
 
 const COLLECTION = "codingRules";
 export const MIN_RULES_PER_NEW_CITY = 1; // a city doesn't need a rule for every weekday
@@ -128,6 +129,7 @@ export const createRule = async ({ city, ...fields }) => {
   }
   const ref = db.collection(COLLECTION).doc();
   await ref.set({ ruleID: ref.id, city: existing.city, ...rule });
+  await refreshCodingAfterSetupChange();
   return shape(await ref.get());
 };
 
@@ -160,6 +162,7 @@ export const createCity = async ({ city, rules }) => {
     batch.set(ref, { ruleID: ref.id, city: name, ...rule });
   });
   await batch.commit();
+  await refreshCodingAfterSetupChange();
   return { city: name, created: cleaned.length };
 };
 
@@ -169,6 +172,7 @@ export const updateRule = async (id, fields) => {
   const snap = await ref.get();
   if (!snap.exists) throw httpError(404, "Coding rule not found.");
   await ref.update(rule); // city is deliberately not editable on an existing rule
+  await refreshCodingAfterSetupChange();
   return shape(await ref.get());
 };
 
@@ -178,6 +182,7 @@ export const deleteRule = async (id) => {
   if (!snap.exists) throw httpError(404, "Coding rule not found.");
   const removed = shape(snap);
   await ref.delete();
+  await refreshCodingAfterSetupChange();
   return removed;
 };
 
@@ -198,6 +203,7 @@ export const deleteCity = async (cityName) => {
     matches.slice(i, i + BATCH).forEach((doc) => batch.delete(doc.ref));
     await batch.commit();
   }
+  await refreshCodingAfterSetupChange();
   return { city: name, deleted: matches.length };
 };
 
@@ -224,5 +230,6 @@ export const renameCity = async (oldName, newName) => {
     matches.slice(i, i + BATCH).forEach((doc) => batch.update(doc.ref, { city: to }));
     await batch.commit();
   }
+  await refreshCodingAfterSetupChange();
   return { oldCity: from, city: to, updated: matches.length };
 };

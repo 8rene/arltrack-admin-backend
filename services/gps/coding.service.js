@@ -86,7 +86,9 @@ import { DAY_NAMES } from "../../utils/date/holidayCalendar.js";
 // service runs continuously for as long as the process lives, not per-request.
 let rulesCache = null;
 let rulesCacheAt = 0;
-const RULES_TTL_MS = 5 * 60 * 1000;
+// Short on purpose: the admin edit may land on a DIFFERENT server instance (serverless), which can't clear this
+// instance's memory. 15 s keeps the worst-case lag small; invalidateCodingCaches() makes it instant on the same one.
+const RULES_TTL_MS = 15 * 1000;
 
 async function getCodingRules() {
   const now = Date.now();
@@ -121,7 +123,14 @@ const pad2 = (n) => String(n).padStart(2, "0");
 // answer only changes at most once a day.
 // Returns { name, date: "YYYY-MM-DD" } when it's a holiday, otherwise null.
 const holidayCache = new Map(); // dayStart ms -> { value, at }
-const HOLIDAY_TTL_MS = 60 * 60 * 1000;
+const HOLIDAY_TTL_MS = 60 * 1000; // was 1 h -- a holiday added/removed today must be seen within a minute
+
+/** Drop the cached coding rules + holidays so the next check re-reads Firestore. Call after any rule/holiday edit. */
+export function invalidateCodingCaches() {
+  rulesCache = null;
+  rulesCacheAt = 0;
+  holidayCache.clear();
+}
 async function isHolidayAt(atInstant) {
   const { y, m, d } = phtParts(atInstant);
   const dayStartMs = Date.UTC(y, m, d) - PHT_OFFSET_MS;
@@ -285,12 +294,18 @@ const bannedOf = (rule) => {
   return banned;
 };
 
+// "City of Meycauayan", "Meycauayan City", "Municipality of Marilao" and "meycauayan" are the same place.
+// Nominatim and the admin who typed the rule rarely agree on the exact wording.
+const normCity = (c) => String(c || "").toLowerCase()
+  .replace(/\b(city of|municipality of|municipality|city)\b/g, "")
+  .replace(/\s+/g, " ").trim();
+
 function ruleAppliesRightNow(rule, city, lastDigit, atInstant) {
   const { dow, minutes } = phtParts(atInstant);
   if (ruleDay(rule) !== dow) return false;
 
   if (rule.city && rule.city.trim() !== "") {
-    if (!city || city.toLowerCase().trim() !== rule.city.toLowerCase().trim()) return false;
+    if (!city || normCity(city) !== normCity(rule.city)) return false;
   }
 
   const rStart = parseRuleTime(rule.startTime);

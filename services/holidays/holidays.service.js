@@ -7,6 +7,7 @@ import {
   weekdayName,
   retraceDate,
 } from "../../utils/date/holidayCalendar.js";
+import { refreshCodingAfterSetupChange } from "../gps/livePing.service.js";
 
 const COLLECTION = "holidays";
 const MIN_YEAR = 2000;
@@ -63,6 +64,7 @@ export const createHoliday = async (input) => {
     holidayDay: weekdayName(ymd),
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
+  await refreshCodingAfterSetupChange();
   return shape(await ref.get());
 };
 
@@ -76,6 +78,7 @@ export const updateHoliday = async (id, input) => {
     holidayDate: ymdToTimestamp(ymd),
     holidayDay: weekdayName(ymd),
   });
+  await refreshCodingAfterSetupChange();
   return shape(await ref.get());
 };
 
@@ -85,6 +88,7 @@ export const deleteHoliday = async (id) => {
   if (!snap.exists) throw httpError(404, "Holiday not found.");
   const removed = shape(snap);
   await ref.delete();
+  await refreshCodingAfterSetupChange();
   return removed;
 };
 
@@ -118,5 +122,6 @@ export const retraceHolidaysToYear = async (year) => {
     await batch.commit();
   }
 
+  if (updates.length) await refreshCodingAfterSetupChange();
   return { updated: updates.length, data: await listHolidays() };
 };

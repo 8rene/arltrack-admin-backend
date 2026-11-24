@@ -47,8 +47,8 @@ export const BookingSession = {
   //   codingAlerts:   { type: "restricted" | "cleared", reason?, city?, rule?, plate?, at, receivedAt, delayed?, afterDropOff? }
   //     at          the time it HAPPENED (tracker clock); receivedAt = when the server heard about it
   //     delayed     true only when receivedAt is >2 min after `at` (e.g. an offline flush)
-  //     afterDropOff  written once droppedOffTime was set: a geofence breach closed by the drop-off, or a coding
-  //                   restriction that happened after it (coding keeps being recorded, geofence stops)
+  //     afterDropOff  written once droppedOffTime was set: a geofence or coding change that happened after the
+  //                   drop-off (both keep being recorded while the car is tracked)
   //     plate       coding "restricted" only -- the plate MASKED, e.g. "AB****3" (first two + last character, never the full plate)
   // Number Coding restrictions found for the car's plate BEFORE the booking was
   // made — the list the customer was warned about. FLAT: one entry per matched rule,

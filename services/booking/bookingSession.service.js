@@ -23,13 +23,19 @@ const SESSIONS = () => db.collection("bookingSessions");
  * Returns { ref, data } or null.
  */
 export const getActiveSessionByCar = async (carID) => {
+  // A car can end up with more than one "active" session (e.g. an old trip nobody marked Returned plus the
+  // current one). limit(1) picked an arbitrary one, so alerts could be written to a different session than the
+  // one the Live screen shows. Pick the newest trip deterministically instead.
   const snap = await SESSIONS()
     .where("carID", "==", carID)
     .where("status", "==", "active")
-    .limit(1)
     .get();
   if (snap.empty) return null;
-  const doc = snap.docs[0];
+  const docs = snap.docs.slice().sort(
+    (a, b) => (sessionStartedAt(b.data())?.getTime() ?? 0) - (sessionStartedAt(a.data())?.getTime() ?? 0)
+  );
+  if (docs.length > 1) console.warn(`[SESSION] car ${carID} has ${docs.length} active sessions -- using the newest; close the others`);
+  const doc = docs[0];
   return { ref: doc.ref, data: doc.data() };
 };
 

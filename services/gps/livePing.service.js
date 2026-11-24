@@ -6,9 +6,9 @@
 
 import admin from "firebase-admin";
 import { db } from "../../config/firebaseConnection/firebase.js";
-import { getActiveSessionByCarCached } from "../../services/booking/bookingSession.service.js";
+import { getActiveSessionByCarCached, getActiveSessionByCar, getAllActiveSessions } from "../../services/booking/bookingSession.service.js";
 import { checkGeofence, decideGeofence } from "./geofence.service.js";
-import { resolveCodingRestriction, maskPlate } from "./coding.service.js";
+import { resolveCodingRestriction, maskPlate, invalidateCodingCaches } from "./coding.service.js";
 import { appendCarPing } from "../sheets/sheets.service.js";
 import { notifyStaff, resolveNotification } from "../notification/notification.service.js";
 
@@ -48,14 +48,17 @@ const fmtManila = (d) =>
 // ones behind it.
 const carQueues = new Map(); // carID -> promise of the last queued ping
 
-export const processLivePing = (carID, lat, lng, speed = 0, offline = false, recordedAt = new Date()) => {
+const enqueueForCar = (carID, fn) => {
   const previous = carQueues.get(carID) || Promise.resolve();
-  const run = previous.then(() => processLivePingNow(carID, lat, lng, speed, offline, recordedAt));
+  const run = previous.then(fn);
   const tail = run.catch(() => {});
   carQueues.set(carID, tail);
   tail.then(() => { if (carQueues.get(carID) === tail) carQueues.delete(carID); });
   return run;
 };
+
+export const processLivePing = (carID, lat, lng, speed = 0, offline = false, recordedAt = new Date()) =>
+  enqueueForCar(carID, () => processLivePingNow(carID, lat, lng, speed, offline, recordedAt));
 
 // A ping that is OLDER than the last alert it would change (an offline backlog arriving out of order, or a late ping
 // overtaking a newer one) says nothing about the car's current state, so it must not raise or clear anything.
@@ -104,6 +107,103 @@ const DEFINITIVE_NOT_RESTRICTED = new Set(["holiday-suspended", "suspended", "no
 const isUsableCodingResult = (r) =>
   !!r && r.restricted !== null && !String(r.reason || "").startsWith("fallback-fixed-rule");
 
+// ── Coding-restriction evaluation ───────────────────────────────
+// City-aware: reverse-geocodes the given (lat, lng) and checks it against Firestore's codingRules
+// (per-rule city, day, time window, plus holiday suspension). See coding.service.js's header.
+//
+// The answer depends on which city Nominatim puts this exact spot in, which can wobble ping to ping near a city line,
+// and a failed lookup used to switch to the fixed MMDA schedule. Either made a restriction that is really on all day
+// log "Started" / "Ended" over and over. So an alert only changes when:
+//   - Started:  this spot AND the previous spot both say restricted (the first ping of a trip has no previous one, so
+//               it counts on its own);
+//   - Ended:    the day / plate / override says so (holiday, suspended), OR the rule's own end time has passed, OR this
+//               spot AND the previous spot both say not restricted (the car really left the city's rule);
+//   - a fixed-schedule fallback answer, or an out-of-order ping, never changes anything.
+// "The previous spot" is the position the session doc already stores, so nothing new is saved anywhere.
+// Returns the session fields to write ({ codingAlerts } or {}) and fires/resolves the staff notification.
+const evaluateCoding = async ({ carID, data, lat, lng, prevPosition, now, droppedOff, lateFields, lateNote }) => {
+  const out = {};
+  const plateNumber = await getPlateNumber(carID);
+  const codingSuspended = data.codingSuspended === true;
+  const codingResult = await resolveCodingRestriction(plateNumber, lat, lng, now, codingSuspended);
+  const lastCodingAlert = (data.codingAlerts || [])[data.codingAlerts?.length - 1];
+  const wasRestricted = lastCodingAlert?.type === "restricted";
+
+  // Does the PREVIOUS ping's spot give the same answer? (Usually a cache hit: that spot was just geocoded.)
+  const previousPingAgrees = async (wantRestricted) => {
+    const hasPrev = prevPosition && typeof prevPosition.lat === "number" && typeof prevPosition.lng === "number";
+    if (!hasPrev) return wantRestricted; // nothing to compare: a trip's first ping may start a restriction, never end one
+    const prev = await resolveCodingRestriction(plateNumber, prevPosition.lat, prevPosition.lng, now, codingSuspended);
+    return isUsableCodingResult(prev) && prev.restricted === wantRestricted;
+  };
+
+  let codingChange = null; // "restricted" | "cleared" | null
+  if (isUsableCodingResult(codingResult) && !isOlderThanLastAlert(lastCodingAlert, now) && codingResult.restricted !== wasRestricted) {
+    if (codingResult.restricted) {
+      if (await previousPingAgrees(true)) codingChange = "restricted";
+    } else if (
+      DEFINITIVE_NOT_RESTRICTED.has(codingResult.reason) ||
+      codingWindowOver(lastCodingAlert, now) ||
+      (await previousPingAgrees(false))
+    ) {
+      codingChange = "cleared";
+    }
+  }
+
+  if (codingChange === "restricted") {
+    out.codingAlerts = admin.firestore.FieldValue.arrayUnion({
+      type: "restricted",
+      reason: codingResult.reason,
+      city: codingResult.city || null,
+      // The rule exactly as it was when it fired ({ id, city, day, start, end,
+      // digits }), so history still shows what applied after rules are edited.
+      // Omitted (not undefined — Firestore rejects that) for older callers.
+      ...(codingResult.rule ? { rule: codingResult.rule } : {}),
+      // Which plate this applied to, masked ("AB****3"): the rule's digits alone don't say, and the full plate
+      // must not end up in the public history file. A plate corrected later can't change what was recorded.
+      ...(maskPlate(plateNumber) ? { plate: maskPlate(plateNumber) } : {}),
+      // Coding keeps being recorded after drop-off (the fine is yours whoever drives); this tags those entries.
+      ...(droppedOff ? { afterDropOff: true } : {}),
+      at: now.toISOString(),
+      ...lateFields,
+    });
+    // Same reasoning as geofence_alert above — staff-only, driver can't act on it.
+    notifyStaff({
+      type: "coding_alert",
+      refID: carID,
+      refCollection: "cars",
+      title: "Coding restriction",
+      message: `Car is currently in a number-coding restricted zone${codingResult.city ? ` (${codingResult.city})` : ""}.${lateNote}`,
+    }).catch((err) => console.error("[NOTIF] coding_alert create failed:", err.message));
+  } else if (codingChange === "cleared") {
+    out.codingAlerts = admin.firestore.FieldValue.arrayUnion({
+      type: "cleared",
+      at: now.toISOString(),
+      // The rule's own end time passed (vs. the car actually leaving the area) — the log shows "Coding window ended".
+      ...(codingWindowOver(lastCodingAlert, now) ? { windowEnded: true } : {}),
+      ...lateFields,
+    });
+    resolveNotification("coding_alert", carID)
+      .catch((err) => console.error("[NOTIF] coding_alert resolve failed:", err.message));
+  }
+
+  // ── Simple live state for the Live screen ──────────────────────
+  // One plain value the page reads directly (codingRestricted + codingCity), instead of working out "the last
+  // entry in codingAlerts". It is written in the SAME update as the log entry, so the two can't disagree. For a trip
+  // that has no value yet (started before this existed) or one that has drifted, it is synced from the log's last entry.
+  if (codingChange === "restricted") {
+    out.codingRestricted = true;
+    out.codingCity = codingResult.city || null;
+  } else if (codingChange === "cleared") {
+    out.codingRestricted = false;
+    out.codingCity = null;
+  } else if (data.codingRestricted !== wasRestricted) {
+    out.codingRestricted = wasRestricted;
+    out.codingCity = wasRestricted ? (lastCodingAlert?.city || null) : null;
+  }
+  return out;
+};
+
 const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) => {
   const session = await getActiveSessionByCarCached(carID);
   if (!session) return; // no active trip on this car — nothing more to do
@@ -146,9 +246,9 @@ const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) =
   const geofenceResult = checkGeofence(lat, lng, data.geofenceZones || []);
   const lastGeofenceAlert = (data.geofenceAlerts || [])[data.geofenceAlerts?.length - 1];
   const wasBreached = lastGeofenceAlert?.type === "breach";
-  // Marked dropped off = the customer is released. The trip stays open (the car may still be driven to
-  // maintenance and keeps being recorded), but geofence alerts are the customer's, so they stop here.
-  // Coding-restriction alerts keep going: a coding fine is yours whoever is driving.
+  // Marked dropped off = the customer is released, but the trip stays open and the car keeps being recorded.
+  // Geofence and coding alerts both keep being logged (and shown Live); entries written after drop-off are
+  // tagged afterDropOff, and a geofence breach after drop-off does not notify staff.
   const droppedOff = !!data.droppedOffTime;
   // Two pings in a row must disagree with the logged state before it changes (see geofence.service.js),
   // so a single bad fix or a car on a zone edge can't raise or clear an alert. The running count lives on
@@ -166,6 +266,7 @@ const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) =
       type: "breach",
       nearestZone: geofenceResult.nearestZone,
       distanceMeters: geofenceResult.distanceMeters,
+      ...(decision.afterDropOff ? { afterDropOff: true } : {}),
       at: now.toISOString(),
       ...lateFields,
     });
@@ -175,7 +276,8 @@ const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) =
     // Fanned out to Owner/Admin/Supervisor (notifyStaff), not the driver —
     // drivers don't have access to the tracker/device or a UI to act on
     // this, so notifying them would just be noise.
-    notifyStaff({
+    // Skipped after drop-off: the log + Live warning cover it, no bell for a released car.
+    if (!decision.afterDropOff) notifyStaff({
       type: "geofence_alert",
       refID: carID,
       refCollection: "cars",
@@ -187,7 +289,6 @@ const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) =
       type: "cleared",
       zone: geofenceResult.nearestZone,
       at: now.toISOString(),
-      // Closed because the car was dropped off while it was still outside, not because it came back.
       ...(decision.afterDropOff ? { afterDropOff: true } : {}),
       ...lateFields,
     });
@@ -198,81 +299,8 @@ const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) =
   if ((Number(data.geofenceFlipCount) || 0) !== decision.count) updates.geofenceFlipCount = decision.count;
 
   // ── Coding-restriction check ────────────────────────────────────
-  // City-aware: reverse-geocodes this ping's actual (lat, lng) and checks it against Firestore's codingRules
-  // (per-rule city, day, time window, plus holiday suspension). See coding.service.js's header.
-  //
-  // The answer depends on which city Nominatim puts this exact spot in, which can wobble ping to ping near a city line,
-  // and a failed lookup used to switch to the fixed MMDA schedule. Either made a restriction that is really on all day
-  // log "Started" / "Ended" over and over. So an alert only changes when:
-  //   - Started:  this ping AND the previous ping both say restricted (the first ping of a trip has no previous one, so
-  //               it counts on its own);
-  //   - Ended:    the day / plate / override says so (holiday, suspended), OR the rule's own end time has passed, OR this
-  //               ping AND the previous ping both say not restricted (the car really left the city's rule);
-  //   - a fixed-schedule fallback answer, or an out-of-order ping, never changes anything.
-  // "The previous ping" is the position this session doc already stores, so nothing new is saved anywhere.
-  const plateNumber = await getPlateNumber(carID);
-  const codingSuspended = data.codingSuspended === true;
-  const codingResult = await resolveCodingRestriction(plateNumber, lat, lng, now, codingSuspended);
-  const lastCodingAlert = (data.codingAlerts || [])[data.codingAlerts?.length - 1];
-  const wasRestricted = lastCodingAlert?.type === "restricted";
-
-  // Does the PREVIOUS ping's spot give the same answer? (Usually a cache hit: that spot was just geocoded.)
-  const previousPingAgrees = async (wantRestricted) => {
-    const hasPrev = prevPosition && typeof prevPosition.lat === "number" && typeof prevPosition.lng === "number";
-    if (!hasPrev) return wantRestricted; // nothing to compare: a trip's first ping may start a restriction, never end one
-    const prev = await resolveCodingRestriction(plateNumber, prevPosition.lat, prevPosition.lng, now, codingSuspended);
-    return isUsableCodingResult(prev) && prev.restricted === wantRestricted;
-  };
-
-  let codingChange = null; // "restricted" | "cleared" | null
-  if (isUsableCodingResult(codingResult) && !isOlderThanLastAlert(lastCodingAlert, now) && codingResult.restricted !== wasRestricted) {
-    if (codingResult.restricted) {
-      if (await previousPingAgrees(true)) codingChange = "restricted";
-    } else if (
-      DEFINITIVE_NOT_RESTRICTED.has(codingResult.reason) ||
-      codingWindowOver(lastCodingAlert, now) ||
-      (await previousPingAgrees(false))
-    ) {
-      codingChange = "cleared";
-    }
-  }
-
-  if (codingChange === "restricted") {
-    updates.codingAlerts = admin.firestore.FieldValue.arrayUnion({
-      type: "restricted",
-      reason: codingResult.reason,
-      city: codingResult.city || null,
-      // The rule exactly as it was when it fired ({ id, city, day, start, end,
-      // digits }), so history still shows what applied after rules are edited.
-      // Omitted (not undefined — Firestore rejects that) for older callers.
-      ...(codingResult.rule ? { rule: codingResult.rule } : {}),
-      // Which plate this applied to, masked ("AB****3"): the rule's digits alone don't say, and the full plate
-      // must not end up in the public history file. A plate corrected later can't change what was recorded.
-      ...(maskPlate(plateNumber) ? { plate: maskPlate(plateNumber) } : {}),
-      // Coding keeps being recorded after drop-off (the fine is yours whoever drives); this tags those entries.
-      ...(droppedOff ? { afterDropOff: true } : {}),
-      at: now.toISOString(),
-      ...lateFields,
-    });
-    // Same reasoning as geofence_alert above — staff-only, driver can't act on it.
-    notifyStaff({
-      type: "coding_alert",
-      refID: carID,
-      refCollection: "cars",
-      title: "Coding restriction",
-      message: `Car is currently in a number-coding restricted zone${codingResult.city ? ` (${codingResult.city})` : ""}.${lateNote}`,
-    }).catch((err) => console.error("[NOTIF] coding_alert create failed:", err.message));
-  } else if (codingChange === "cleared") {
-    updates.codingAlerts = admin.firestore.FieldValue.arrayUnion({
-      type: "cleared",
-      at: now.toISOString(),
-      // The rule's own end time passed (vs. the car actually leaving the area) — the log shows "Coding window ended".
-      ...(codingWindowOver(lastCodingAlert, now) ? { windowEnded: true } : {}),
-      ...lateFields,
-    });
-    resolveNotification("coding_alert", carID)
-      .catch((err) => console.error("[NOTIF] coding_alert resolve failed:", err.message));
-  }
+  // Shared with recheckCodingForActiveSessions() below (see evaluateCoding for the rules).
+  Object.assign(updates, await evaluateCoding({ carID, data, lat, lng, prevPosition, now, droppedOff, lateFields, lateNote }));
 
   await ref.update(updates);
 
@@ -295,5 +323,57 @@ const processLivePingNow = async (carID, lat, lng, speed, offline, recordedAt) =
     });
   } catch (err) {
     console.error("[GPS] Sheets append failed (session doc was still updated):", err.message);
+  }
+};
+
+/**
+ * Re-evaluates number coding for every trip that is active RIGHT NOW, using each car's last known position, without
+ * waiting for the next GPS ping. Call it after a coding rule or holiday is created/edited/deleted (so a change shows
+ * up immediately) and, optionally, from a 1-minute cron so windows opening/closing (7:00 AM, 5:00 PM...) show on time.
+ * Runs through the same per-car queue as live pings, so it can never race one.
+ * @returns {Promise<{checked: number, changed: number}>}
+ */
+export const recheckCodingForActiveSessions = async () => {
+  const sessions = await getAllActiveSessions();
+  let checked = 0, changed = 0;
+  await Promise.all(sessions.map(({ data }) => {
+    const carID = data.carID;
+    const pos = data.currentPosition;
+    if (!carID || !pos || typeof pos.lat !== "number" || typeof pos.lng !== "number") return null;
+    return enqueueForCar(carID, async () => {
+      // Re-read inside the queue: a ping may have updated the session while we were waiting.
+      const fresh = await getActiveSessionByCar(carID);
+      if (!fresh) return;
+      const d = fresh.data;
+      const p = d.currentPosition;
+      if (!p || typeof p.lat !== "number" || typeof p.lng !== "number") return;
+      checked++;
+      const now = new Date();
+      const patch = await evaluateCoding({
+        carID, data: d, lat: p.lat, lng: p.lng, prevPosition: p, now,
+        droppedOff: !!d.droppedOffTime, lateFields: { receivedAt: now.toISOString() }, lateNote: "",
+      });
+      if (Object.keys(patch).length) {
+        await fresh.ref.update({ ...patch, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        changed++;
+      }
+    }).catch((err) => console.error(`[CODING] recheck failed for car ${carID}:`, err.message));
+  }));
+  return { checked, changed };
+};
+
+/**
+ * What the admin services call after editing coding rules / holidays: clear the caches, then re-check active trips.
+ * Never throws and never takes longer than `timeoutMs`, so a slow geocode can't fail or hang the admin's save.
+ */
+export const refreshCodingAfterSetupChange = async (timeoutMs = 8000) => {
+  try {
+    invalidateCodingCaches();
+    await Promise.race([
+      recheckCodingForActiveSessions(),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  } catch (err) {
+    console.error("[CODING] refresh after setup change failed:", err.message);
   }
 };
